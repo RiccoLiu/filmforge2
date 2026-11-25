@@ -1,0 +1,9 @@
+{
+    "cmake.useCMakePresets": "never", // "auto" // "never" // "always"
+
+    "cmake.configureSettings": {
+        "VCPKG_TARGET_TRIPLET": "x64-windows", // "x64-windows-static" // "x64-windows-static-md" // 
+        "CMAKE_TOOLCHAIN_FILE": "E:/LC/work/project/vcpkg/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/deps"
+    }
+}

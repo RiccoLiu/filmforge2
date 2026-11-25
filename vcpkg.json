@@ -1,0 +1,22 @@
+{
+  "name": "filmforge",
+  "version-string": "0.1.0",
+  "features": {
+    "desktop": {
+      "description": "FilmForge Qt workstation",
+      "dependencies": [
+        { "name": "qtbase", "platform": "linux", "default-features": false, "features": ["xcb"] },
+        { "name": "sqlite3", "default-features": false },
+        { "name": "qtbase", "default-features": false, "features": ["widgets", "opengl", "thread", "png", "freetype"] }
+      ]
+    },
+    "cv": {
+      "description": "FilmForge OpenCV plugin",
+      "dependencies": [
+        { "name": "opencv", "default-features": false, "features": ["contrib", "nonfree"] }
+      ]
+    }
+  }
+}
+
+
