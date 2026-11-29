@@ -10,15 +10,15 @@
 #include <QUndoStack>
 #include <functional>
 #include "device.hpp"
-// class QCheckBox;
-// class QComboBox;
-// class QLineEdit;
-// class QTreeWidget;
-// class QFormLayout;
+class QCheckBox;
+class QComboBox;
+class QLineEdit;
+class QTreeWidget;
+class QFormLayout;
 // class QLabel;
-// class QPlainTextEdit;
-// class QTextBrowser;
-// class QSlider;
+class QPlainTextEdit;
+class QTextBrowser;
+class QSlider;
 // class QTabWidget;
 // class QAction;
 class MainWindow : public QMainWindow
@@ -34,6 +34,7 @@ class MainWindow : public QMainWindow
     void detach();
     void params();
     void start(bool once);
+    void stop();
     void buttons();
     // void measure();
     // void calibrate();
@@ -41,9 +42,9 @@ class MainWindow : public QMainWindow
     // void viewFile(QString file);
     // void compare();
     // void project(bool write);
-    // void preview();
+    void preview();
     void log(QString, QString);
-    // void filterLog();
+    void filterLog();
 private:
     QString path_, db_;
     ff::IDevice *device_ = nullptr;
@@ -53,11 +54,22 @@ private:
     std::map<QString, QAction *> acts_;
 
     QUndoStack undo_;
+    QTreeWidget *tree_;
+    QTabWidget *tabs_;
+    QLabel *preview_;
+    QLabel *image_;
+    QTextBrowser *reportView_;
 
+    QFormLayout *form_;
+    QCheckBox *invert_;
+    QSlider *ww_, *wl_, *gamma_;
+    std::vector<std::unique_ptr<QPluginLoader>> loaders_;
+
+    QPlainTextEdit *logs_;
 
     QStringList history_;
-    // QComboBox *logLevel_;
-    // QLineEdit *logRun_;
+    QComboBox *logLevel_;
+    QLineEdit *logRun_;
     // void job(std::function<void()>);
     // void present(ff::FramePtr, ff::FramePtr, std::shared_ptr<const ff::TilePyramid>);
     // ff::IDevice *device_ = nullptr;

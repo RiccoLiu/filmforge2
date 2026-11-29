@@ -19,10 +19,10 @@ if(WIN32)
       install(FILES "${platform}" DESTINATION bin/platforms CONFIGURATIONS ${config})
     endif()
   endforeach()
-#   add_custom_command(TARGET ff_app POST_BUILD
-#     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ff_app>/platforms"
-#     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-#     "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/$<$<CONFIG:Debug>:debug/>Qt6/plugins/platforms/qwindows$<$<CONFIG:Debug>:d>.dll"
-#     "$<TARGET_FILE_DIR:ff_app>/platforms")
+  add_custom_command(TARGET ff_app POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ff_app>/platforms"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/$<$<CONFIG:Debug>:debug/>Qt6/plugins/platforms/qwindows$<$<CONFIG:Debug>:d>.dll"
+    "$<TARGET_FILE_DIR:ff_app>/platforms")
   install(DIRECTORY "$<TARGET_FILE_DIR:ff_app>/" DESTINATION bin FILES_MATCHING PATTERN "*.dll" PATTERN "CMakeFiles" EXCLUDE PATTERN "ff_app_autogen" EXCLUDE PATTERN "plugins" EXCLUDE)
 endif()

@@ -5,9 +5,11 @@
 #include <cstddef>
 #include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -97,69 +99,102 @@ protected:
 template<typename ShareDataT>
 class ShareDataPool {
 public:
-    static ShareDataPool<ShareDataT> &GetInstance() {
-        static ShareDataPool<ShareDataT> theInstance;
-        return theInstance;
+    static ShareDataPool& GetInstance() {
+        static ShareDataPool instance;
+        return instance;
     }
 
-    // 按 pool_name 到对应的子池取内存：同一 pool_name 共享同一个子池，
-    // 不同 pool_name 相互独立。对象在最后一个持有者释放后归还到取自的那个子池。
+    // 按名称获取对应子池中的对象，最后一个持有者释放后尝试归还到原子池。
     std::shared_ptr<ShareDataT> AcquireData(std::string pool_name) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        auto pool = GetOrCreatePool(std::move(pool_name));
+        auto data = pool->Acquire();
 
-        std::shared_ptr<ShareDataT> data = nullptr;
-        auto& free_list = free_array_[pool_name];
-        if (!free_list.empty()) {
-            data = free_list.back();
-            free_list.pop_back();
-        } else {
-            ++allocated_[pool_name];
-            data = std::make_shared<ShareDataT>();
-        }
-
-        // 创建带自定义删除器的控制块：释放时按来源 pool_name 归还到对应子池
-        auto recycler = std::shared_ptr<void>(
-            nullptr,
-            [this, pool_name = std::move(pool_name), data](void*) {
-                this->ReleaseData(data, pool_name);
-            }
-        );
-        return std::shared_ptr<ShareDataT>(recycler, data.get());
+        return std::shared_ptr<ShareDataT>(data.release(),
+            [weak_pool = std::weak_ptr<SubPool>(pool)](ShareDataT* ptr) noexcept {
+                std::unique_ptr<ShareDataT> returning_data(ptr);
+                // 程序退出时，借出的对象可能比子池活得更久。
+                if (auto owner = weak_pool.lock()) {
+                    owner->Recycle(std::move(returning_data));
+                }
+            });
     }
 
-    // pool_name 子池累计创建的对象数（只增不减，在用数 = allocated - free）。
+    // 子池累计创建的对象数，包含之后因回收失败而销毁的对象。
     int GetAllocated(const std::string& pool_name) const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (auto it = allocated_.find(pool_name); it != allocated_.end()) {
-            return it->second;
+        if (auto pool = FindPool(pool_name)) {
+            std::lock_guard<std::mutex> lock(pool->mutex);
+            return pool->allocated;
         }
         return 0;
     }
 
-    // pool_name 子池当前缓存（空闲）的对象数。
+    // 子池当前缓存的空闲对象数。
     int GetFree(const std::string& pool_name) const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (auto it = free_array_.find(pool_name); it != free_array_.end()) {
-            return static_cast<int>(it->second.size());
+        if (auto pool = FindPool(pool_name)) {
+            std::lock_guard<std::mutex> lock(pool->mutex);
+            return static_cast<int>(pool->free_list.size());
         }
         return 0;
     }
 
 private:
-    ShareDataPool() {}
-    ~ShareDataPool() {}
+    struct SubPool {
+        std::unique_ptr<ShareDataT> Acquire() {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!free_list.empty()) {
+                    auto data = std::move(free_list.back());
+                    free_list.pop_back();
+                    return data;
+                }
+            }
+
+            auto data = std::make_unique<ShareDataT>();
+            std::lock_guard<std::mutex> lock(mutex);
+            if (allocated == (std::numeric_limits<int>::max)()) {
+                throw std::overflow_error("ShareDataPool allocation count overflow");
+            }
+            ++allocated;
+            return data;
+        }
+
+        void Recycle(std::unique_ptr<ShareDataT> data) noexcept {
+            try {
+                data->Reset();
+                std::lock_guard<std::mutex> lock(mutex);
+                free_list.push_back(std::move(data));
+            } catch (...) {
+                // 重置或缓存失败时，由 data 析构对象，异常不传播给 shared_ptr 的调用方。
+            }
+        }
+
+        std::mutex mutex;
+        int allocated = 0;
+        std::vector<std::unique_ptr<ShareDataT>> free_list;
+    };
+
+    ShareDataPool() = default;
+    ~ShareDataPool() = default;
     ShareDataPool(const ShareDataPool&) = delete;
     ShareDataPool& operator=(const ShareDataPool&) = delete;
 
-    void ReleaseData(std::shared_ptr<ShareDataT> data, const std::string& pool_name) {
-        data->Reset(); // 清除之前的状态
+    std::shared_ptr<SubPool> GetOrCreatePool(std::string pool_name) {
         std::lock_guard<std::mutex> lock(mutex_);
-        free_array_[pool_name].push_back(std::move(data));
+        auto it = pools_.lower_bound(pool_name);
+        if (it != pools_.end() && it->first == pool_name) {
+            return it->second;
+        }
+        return pools_.emplace_hint(it, std::move(pool_name), std::make_shared<SubPool>())->second;
+    }
+
+    std::shared_ptr<SubPool> FindPool(const std::string& pool_name) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = pools_.find(pool_name);
+        return it == pools_.end() ? nullptr : it->second;
     }
 
     mutable std::mutex mutex_;
-    std::map<std::string, int> allocated_;
-    std::map<std::string, std::vector<std::shared_ptr<ShareDataT>>> free_array_;
+    std::map<std::string, std::shared_ptr<SubPool>> pools_;
 };
 
 /**

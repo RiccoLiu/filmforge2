@@ -11,6 +11,25 @@
 
 using namespace ff;
 
+class Change final : public QUndoCommand
+{
+    std::function<void(QVariant)> set_;
+    QVariant before_, after_;
+
+  public:
+    Change(std::function<void(QVariant)> set, QVariant a, QVariant b) : set_(std::move(set)), before_(a), after_(b)
+    {
+    }
+    void undo() override
+    {
+        set_(before_);
+    }
+    void redo() override
+    {
+        set_(after_);
+    }
+};
+
 MainWindow::MainWindow() {
     auto dataPath = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     if (qEnvironmentVariableIsSet("FILMFORGE_TEST_DATA"))
@@ -65,7 +84,8 @@ MainWindow::MainWindow() {
     action(devices, "actDisconnect", "断开", "Ctrl+W", [this] { detach(); });
     action(acq, "actSnap", "单次", "F8", [this] { start(true); });
     action(acq, "actStart", "连续", "Ctrl+R", [this] { start(false); });
-    // action(acq, "actStop", "停止", "Esc", [this] { pipe_.stop(); });
+    action(acq, "actStop", "停止", "Esc", [this] { stop(); });
+
     auto *lossless = acq->addAction("无损采集");
     lossless->setCheckable(true);
     connect(lossless, &QAction::toggled, this, [this](bool value) { lossless_ = value; });
@@ -88,7 +108,6 @@ MainWindow::MainWindow() {
     help->addAction("操作说明", this, [this] {
         QMessageBox::information(this, "影像操作", "滚轮缩放，左键拖动平移，右键设置测距起点。");
     });
-#if 0
     auto dock = [&](QString id, QString title, QWidget *content, Qt::DockWidgetArea area) {
         auto *d = new QDockWidget(title, this);
         d->setObjectName(id);
@@ -107,28 +126,31 @@ MainWindow::MainWindow() {
     connect(scanBtn, &QPushButton::clicked, acts_["actScan"], &QAction::trigger);
     lv->addWidget(scanBtn);
     dock("dockDevices", "设备", left, Qt::LeftDockWidgetArea);
+
     tabs_ = new QTabWidget;
     tabs_->setObjectName("tabCenter");
     setCentralWidget(tabs_);
     tabs_->setObjectName("tabCenter");
     preview_ = new QLabel("连接设备后开始采集");
+    preview_->setObjectName("viewPreview");
     preview_->setAlignment(Qt::AlignCenter);
     preview_->setStyleSheet("background:#15181e;color:#bcd");
     preview_->setMinimumSize(120, 90);
     preview_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
-    image_ = new ImageView;
+    image_ = new QLabel("ImageView");
+    image_->setObjectName("viewImage");
     reportView_ = new QTextBrowser;
     reportView_->setObjectName("viewReport");
-    image_->setObjectName("viewImage");
-    preview_->setObjectName("viewPreview");
     tabs_->addTab(preview_, "2D 预览");
     tabs_->addTab(image_, "影像视图");
     tabs_->addTab(reportView_, "质控报告");
+
     auto *right = new QWidget;
     auto *v = new QVBoxLayout(right);
     form_ = new QFormLayout;
     v->addLayout(form_);
     v->addStretch();
+
     QSettings settings;
     auto slider = [&](QString name, QString key, int min, int max, int def) {
         auto *s = new QSlider(Qt::Horizontal);
@@ -145,9 +167,12 @@ MainWindow::MainWindow() {
     invert_ = new QCheckBox("反转灰度");
     invert_->setChecked(settings.value("display/invert", false).toBool());
     v->addWidget(invert_);
+
+
     connect(invert_, &QCheckBox::toggled, this, [this] { preview(); });
     auto *autoLut = new QPushButton("自适应窗宽窗位");
     v->addWidget(autoLut);
+#if 0
     connect(autoLut, &QPushButton::clicked, this, [this] {
         if (!corrected_ || job_)
             return;
@@ -174,9 +199,11 @@ MainWindow::MainWindow() {
             });
         });
     });
+#endif
     for (auto s : {ww_, wl_, gamma_})
         connect(s, &QSlider::valueChanged, this, [this] { preview(); });
     dock("dockParameters", "设备与显示参数", right, Qt::RightDockWidgetArea);
+
     logs_ = new QPlainTextEdit;
     logs_->setObjectName("tableLog");
     logs_->setReadOnly(true);
@@ -201,6 +228,7 @@ MainWindow::MainWindow() {
         filterLog();
     });
     dock("dockLog", "运行日志", pane, Qt::BottomDockWidgetArea);
+#if 0
     auto *hud = new QLabel;
     hud->setObjectName("labelHud");
     statusBar()->addPermanentWidget(hud);
@@ -243,7 +271,31 @@ MainWindow::~MainWindow() {
 
 
 void MainWindow::scan() {
+    if (device_)
+        return;
+    tree_->clear();
+    loaders_.clear();
+    QDir dir(QCoreApplication::applicationDirPath() + "/plugins");
+    for (auto &path : dir.entryList(QDir::Files))
+    {
+        auto loader = std::make_unique<QPluginLoader>(dir.filePath(path));
+        if (loader->metaData()["IID"].toString() != "org.filmforge.IDevice/1.0")
+            continue;
+        auto *dev = qobject_cast<IDevice *>(loader->instance());
+        if (!dev)
+        {
+            log("WARN", loader->errorString());
+            continue;
+        }
+        auto *item = new QTreeWidgetItem(tree_, {QString(dev->Info().id.c_str())});
+        item->setData(0, Qt::UserRole, int(loaders_.size()));
+        // if (dev->pluginId() == "ff.mock_camera")
+        //     tree_->setCurrentItem(item);
 
+        loaders_.push_back(std::move(loader));
+    }
+    log("INFO", QString("发现 %1 个设备插件").arg(loaders_.size()));
+    buttons();
 }
 
 void MainWindow::attach() {
@@ -255,15 +307,72 @@ void MainWindow::detach() {
 }
 
 void MainWindow::params() {
+    undo_.clear();
+    while (form_->rowCount())
+        form_->removeRow(0);
+    if (!device_)
+        return;
+    for (auto p : device_->Parameters())
+    {
+        auto *field = new QLineEdit(p.value.toString());
+        field->setObjectName(p.key);
+        form_->addRow(p.key + " " + p.unit, field);
 
+//         struct DeviceParam {
+//     QString     key;           // GenICam-like name, e.g. "ExposureTimeUs"
+//     QString     displayName;
+//     QString     unit;           // "µs"、"°C"、"%"
+//     QString     description;
+//     ParamType   type = ParamType::Real;
+//     QVariant    value;
+//     QVariant    minimum;
+//     QVariant    maximum;
+//     QStringList options;       // only for Enum
+//     bool        readOnly = false;
+// };
+
+        connect(field, &QLineEdit::editingFinished, this, [this, p, field] {
+            if (state_ != DeviceState::Idle)
+                return;
+            QVariant prev;
+            for (auto n : device_->Parameters())
+                if (n.key == p.key)
+                    prev = n.value;
+            QVariant next = field->text();
+            auto ok = device_->SetParameter(p.key, next);
+            if (!ok)
+            {
+                log("WARN", QString::fromStdString(ok.GetError().ToString()));
+                field->setText(prev.toString());
+                return;
+            }
+            if (prev.toString() != next.toString())
+                undo_.push(new Change(
+                    [this, key = p.key, field](QVariant v) {
+                        if (state_ == DeviceState::Idle && device_)
+                        {
+                            device_->SetParameter(key, v);
+                            field->setText(v.toString());
+                        }
+                    },
+                    prev, next));
+        });
+    }
+}
+void MainWindow::preview() {
+    
 }
 
 void MainWindow::start(bool once) {
 
 }
 
+void MainWindow::stop() {
+
+}
 void MainWindow::buttons()
 {
+#if 1
     bool idle = state_ == DeviceState::Idle && !busy_, off = state_ == DeviceState::Disconnected;
     // acts_["actViewFile"]->setEnabled(!busy_ && (idle || off));
     // acts_["actCompare"]->setEnabled(idle && corrected_ && cal_);
@@ -274,7 +383,7 @@ void MainWindow::buttons()
     acts_["actSnap"]->setEnabled(idle);
     acts_["actStart"]->setEnabled(idle);
     acts_["actStop"]->setEnabled(state_ == DeviceState::Acquiring || state_ == DeviceState::Processing);
-    acts_["actCalibrate"]->setEnabled(idle);
+    // acts_["actCalibrate"]->setEnabled(idle);
     // acts_["actMeasure"]->setEnabled(idle && frame_ && cal_);
     // acts_["actExport"]->setEnabled(idle && report_);
     // acts_["actOpenProject"]->setEnabled(off || idle);
@@ -285,11 +394,12 @@ void MainWindow::buttons()
     // const char *states[] = {"未连接", "就绪", "采集中", "处理中", "错误", "恢复中"};
     // status_->setText(
     //     QString("%1   |   16 bit   |   mm   |   OD   |   run=%2").arg(states[int(state_)]).arg(pipe_.runId()));
+#endif
 }
 
 void MainWindow::log(QString level, QString message)
 {
-#if 0
+#if 1
     auto line = QString("[%1][%2][workstation][run=%3] %4")
                     .arg(QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs), level)
                     .arg(333)// .arg(pipe_.runId())
@@ -302,3 +412,8 @@ void MainWindow::log(QString level, QString message)
         logs_->appendPlainText(line);
 #endif
 }
+
+void MainWindow::filterLog() {
+    
+}
+
