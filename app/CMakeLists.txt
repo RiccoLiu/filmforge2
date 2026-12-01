@@ -1,4 +1,4 @@
-add_executable(ff_app WIN32 src/main.cpp src/MainWindow.cpp)
+add_executable(ff_app WIN32 src/main.cpp src/MainWindow.cpp src/DeviceWorker.cpp)
 target_link_libraries(ff_app PRIVATE ff_device Qt6::Widgets Qt6::OpenGLWidgets)
 
 if(TARGET ff_hik_camera)

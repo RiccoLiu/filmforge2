@@ -12,7 +12,7 @@ if(TARGET ff_app AND TARGET Qt6::QOffscreenIntegrationPlugin)
     LIBRARY_OUTPUT_DIRECTORY "${app_test_dir}/plugins"
     RUNTIME_OUTPUT_DIRECTORY "${app_test_dir}/plugins")
 
-  add_executable(ff_app_tests ff_app_tests.cpp ../app/src/MainWindow.cpp)
+  add_executable(ff_app_tests ff_app_tests.cpp ../app/src/MainWindow.cpp ../app/src/DeviceWorker.cpp)
   target_include_directories(ff_app_tests PRIVATE ../app/src)
   target_link_libraries(ff_app_tests PRIVATE ff_device Qt6::Widgets)
   set_target_properties(ff_app_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${app_test_dir}")

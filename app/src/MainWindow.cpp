@@ -1,5 +1,6 @@
 
 #include "MainWindow.hpp"
+#include "DeviceWorker.hpp"
 
 #include <QDateTime>
 #include <QPdfWriter>
@@ -11,34 +12,6 @@
 #include "state_machine.hpp"
 
 using namespace ff;
-
-class Change final : public QUndoCommand
-{
-    std::function<bool(const QVariant &)> set_;
-    QVariant before_, after_;
-    bool firstRedo_ = true;
-
-  public:
-    Change(std::function<bool(const QVariant &)> set, QVariant a, QVariant b)
-        : set_(std::move(set)), before_(std::move(a)), after_(std::move(b))
-    {
-    }
-    void undo() override
-    {
-        if (!set_(before_))
-            setObsolete(true);
-    }
-    void redo() override
-    {
-        // push() calls redo() even though the edit was already applied.
-        if (firstRedo_) {
-            firstRedo_ = false;
-            return;
-        }
-        if (!set_(after_))
-            setObsolete(true);
-    }
-};
 
 static void showParameterValue(QLineEdit *field, const QVariant &value) {
     const QSignalBlocker blocker(field);
@@ -75,14 +48,10 @@ MainWindow::MainWindow() {
 
     action(devices, "actRecover", "恢复连接", "", [this] { recover(); }, false);
 
-    auto u = undo_.createUndoAction(this, "撤销");
-    auto r = undo_.createRedoAction(this, "重做");
-    u->setObjectName("actUndo");
-    r->setObjectName("actRedo");
-    u->setShortcut(QKeySequence::Undo);
-    r->setShortcut(QKeySequence::Redo);
-    edit->addAction(u);
-    edit->addAction(r);
+    action(edit, "actUndo", "撤销", "", [this] { stepParameterHistory(ParameterAction::Undo); }, false);
+    action(edit, "actRedo", "重做", "", [this] { stepParameterHistory(ParameterAction::Redo); }, false);
+    acts_["actUndo"]->setShortcuts(QKeySequence::Undo);
+    acts_["actRedo"]->setShortcuts(QKeySequence::Redo);
     action(devices, "actScan", "扫描设备", "F5", [this] { scan(); }, false);
     action(devices, "actConnect", "连接", "Ctrl+O", [this] { attach(); });
     action(devices, "actDisconnect", "断开", "Ctrl+W", [this] { detach(); });
@@ -195,217 +164,247 @@ MainWindow::MainWindow() {
     status_ = new QLabel;
     statusBar()->addPermanentWidget(status_);
     connect(tree_, &QTreeWidget::currentItemChanged, this, [this] { buttons(); });
+    previewTimer_.setInterval(33);
+    connect(&previewTimer_, &QTimer::timeout, this, &MainWindow::preview);
+    setupDeviceWorker();
     scan();
 }
 
 MainWindow::~MainWindow() {
     disconnect(tree_, &QTreeWidget::currentItemChanged, this, nullptr);
-    if (device_) {
-        disconnectDeviceSignals();
-        device_->Close();
-        device_ = nullptr;
-    }
+    shutdownDeviceWorker();
+    deviceThread_.wait();
 }
 
+void MainWindow::closeEvent(QCloseEvent *event) {
+    if (deviceWorker_) {
+        event->ignore();
+        shutdownDeviceWorker();
+        return;
+    }
+    QMainWindow::closeEvent(event);
+}
+
+void MainWindow::setupDeviceWorker() {
+    deviceWorker_ = new DeviceWorker;
+    deviceWorker_->moveToThread(&deviceThread_);
+    connect(&deviceThread_, &QThread::finished, deviceWorker_, &QObject::deleteLater);
+    connect(&deviceThread_, &QThread::finished, this, [this] {
+        deviceWorker_ = nullptr;
+        close();
+    });
+
+    connect(deviceWorker_, &DeviceWorker::scanned, this,
+        [this](const QStringList &ids, const QStringList &warnings) {
+            if (closing_)
+                return;
+            tree_->clear();
+            for (qsizetype i = 0; i < ids.size(); ++i) {
+                auto *item = new QTreeWidgetItem(tree_, {ids[i]});
+                item->setData(0, Qt::UserRole, i);
+            }
+            tree_->setCurrentItem(tree_->topLevelItem(0));
+            for (const auto &warning : warnings)
+                log("WARN", warning);
+            log("INFO", QString("发现 %1 个设备插件").arg(ids.size()));
+            deviceRequestPending_ = false;
+            buttons();
+        });
+    connect(deviceWorker_, &DeviceWorker::opened, this,
+        [this](const QString &error, const QList<DeviceParam> &parameters) {
+            if (closing_)
+                return;
+            deviceRequestPending_ = false;
+            if (error.isEmpty()) {
+                stateChange(DeviceEvent::Connect);
+                updateParams(parameters);
+            } else {
+                log("ERROR", error);
+            }
+            buttons();
+        });
+    connect(deviceWorker_, &DeviceWorker::closed, this, [this](const QString &error) {
+        if (closing_)
+            return;
+        deviceRequestPending_ = false;
+        if (error.isEmpty()) {
+            stateChange(DeviceEvent::Disconnect);
+            updateParams({});
+        } else {
+            deviceFailed(error);
+        }
+        buttons();
+    });
+    connect(deviceWorker_, &DeviceWorker::recovered, this,
+        [this](const QString &error, const QList<DeviceParam> &parameters) {
+            if (closing_)
+                return;
+            if (!error.isEmpty()) {
+                deviceFailed(error);
+                return;
+            }
+            stateChange(DeviceEvent::RecoverDone);
+            updateParams(parameters);
+            buttons();
+            log("INFO", "设备已恢复");
+        });
+    connect(deviceWorker_, &DeviceWorker::started, this,
+        [this](const QString &error, const QList<DeviceParam> &parameters) {
+            if (closing_)
+                return;
+            deviceRequestPending_ = false;
+            if (error.isEmpty() && fsm_.Can(DeviceEvent::StartAcquire)) {
+                reportView_->clear();
+                stateChange(DeviceEvent::StartAcquire);
+                updateParams(parameters);
+                previewTimer_.start();
+            } else if (!error.isEmpty()) {
+                log("ERROR", error);
+            }
+            buttons();
+        });
+    connect(deviceWorker_, &DeviceWorker::stopped, this, [this](quint64 runId) {
+        if (closing_ || runId != runId_ || !fsm_.Can(DeviceEvent::StopAcquire))
+            return;
+        previewTimer_.stop();
+        stateChange(DeviceEvent::StopAcquire);
+        buttons();
+    });
+    connect(deviceWorker_, &DeviceWorker::failed, this, &MainWindow::deviceFailed);
+    connect(deviceWorker_, &DeviceWorker::snapshotReady, this, [this](quint64 runId, const FramePtr &frame) {
+        if (closing_ || runId != runId_)
+            return;
+        if (fsm_.Can(DeviceEvent::RequestStop)) {
+            previewTimer_.stop();
+            stateChange(DeviceEvent::RequestStop);
+            buttons();
+        }
+        if (fsm_.State() == DeviceState::Stopping)
+            displayFrame(frame);
+    });
+    connect(deviceWorker_, &DeviceWorker::parameterWritten, this, &MainWindow::parameterWritten);
+
+    deviceThread_.setObjectName("CameraDevice");
+    deviceThread_.start();
+}
+
+void MainWindow::shutdownDeviceWorker() {
+    if (!deviceWorker_ || closing_)
+        return;
+    closing_ = true;
+    previewTimer_.stop();
+    buttons();
+    QMetaObject::invokeMethod(deviceWorker_, &DeviceWorker::shutdown, Qt::QueuedConnection);
+}
 
 void MainWindow::scan() {
-    if (device_)
+    if (closing_ || deviceRequestPending_ || fsm_.State() != DeviceState::Disconnected)
         return;
-    tree_->clear();
-    loaders_.clear();
-    QDir dir(QCoreApplication::applicationDirPath() + "/plugins");
-    for (auto &path : dir.entryList(QDir::Files))
-    {
-        auto loader = std::make_unique<QPluginLoader>(dir.filePath(path));
-        const auto iid = loader->metaData()["IID"].toString();
-        if (iid != FF_DEVICE_IID) {
-            if (iid.startsWith("org.filmforge.IDevice/"))
-                log("WARN", QString("设备插件接口版本不匹配：%1 (%2)").arg(path, iid));
-            continue;
-        }
-        auto *dev = qobject_cast<IDevice *>(loader->instance());
-        if (!dev)
-        {
-            log("WARN", loader->errorString());
-            continue;
-        }
-        auto *item = new QTreeWidgetItem(tree_, {QString(dev->Info().id.c_str())});
-        item->setData(0, Qt::UserRole, int(loaders_.size()));
-        loaders_.push_back(std::move(loader));
-    }
-    tree_->setCurrentItem(tree_->topLevelItem(0));
-    log("INFO", QString("发现 %1 个设备插件").arg(loaders_.size()));
+    deviceRequestPending_ = true;
     buttons();
+    QMetaObject::invokeMethod(deviceWorker_, &DeviceWorker::scan, Qt::QueuedConnection);
 }
 
 void MainWindow::attach() {
-    if (device_ || !fsm_.Can(DeviceEvent::Connect))
+    if (closing_ || deviceRequestPending_ || !fsm_.Can(DeviceEvent::Connect))
+        return;
+    const auto *item = tree_->currentItem();
+    if (!item)
         return;
 
-    auto item = tree_->currentItem();
-    if (!item) {
-        return;
-    }
-    IDevice *d = qobject_cast<IDevice *>(loaders_.at(item->data(0, Qt::UserRole).toInt())->instance());
-    if (!d)
-        return;
-    const DeviceInfo& info = d->Info();
-    if (info.id == "ff.hik_camera") {
+    const auto index = item->data(0, Qt::UserRole).value<qsizetype>();
+    QString path;
+    if (item->text(0) == "ff.hik_camera") {
         bool accepted = false;
         const auto serial = QInputDialog::getText(this, "连接海康相机", "相机序列号（只有一台时可留空）",
-                                           QLineEdit::Normal, {}, &accepted);
-        if (!accepted)
+                                                   QLineEdit::Normal, {}, &accepted);
+        if (!accepted || closing_)
             return;
-        path_ = serial.trimmed();
-    } else {
-        path_.clear();
+        path = serial.trimmed();
     }
 
-    auto status = d->Open(path_);
-    if (!status)     {
-        log("ERROR", QString::fromStdString(status.GetError().ToString()));
-        return;
-    }
-    device_ = d;
-    const auto attachmentId = deviceAttachmentId_;
-    deviceErrorConnection_ = connect(device_, &IDevice::errorOccurred, this,
-        [this, attachmentId](const Error &error) {
-            if (attachmentId == deviceAttachmentId_)
-                deviceFailed(error);
-        });
-    deviceStoppedConnection_ = connect(device_, &IDevice::acquisitionStopped, this,
-        [this, attachmentId](quint64 runId) {
-            if (attachmentId != deviceAttachmentId_ || runId != runId_ || fsm_.State() != DeviceState::Stopping)
-                return;
-            stateChange(DeviceEvent::StopAcquire);
-            buttons();
-        });
-    deviceFrameConnection_ = connect(device_, &IDevice::frameReady, this,
-        [this, attachmentId](ff::FramePtr frame) {
-            if (attachmentId != deviceAttachmentId_ || fsm_.State() != DeviceState::Acquiring || !frame)
-                return;
-
-            if (singleFrame_)
-                stop();
-
-            struct BufferOwner { ff::FramePtr frame_ptr; };
-
-            QImage::Format fmt = QImage::Format_Invalid;
-            switch (frame->Format()) {
-            case ff::PixelFormat::Mono8:  fmt = QImage::Format_Grayscale8;  break;
-            case ff::PixelFormat::Mono12:
-            case ff::PixelFormat::Mono16: fmt = QImage::Format_Grayscale16; break;
-            case ff::PixelFormat::RGB8:   fmt = QImage::Format_RGB888; break;
-            default: return;
-            }
-
-            QImage img(frame->Data(), frame->Width(), frame->Height(), frame->Stride(), fmt,
-                [](void* p) { delete static_cast<BufferOwner*>(p); }, new BufferOwner{frame});
-            if (img.isNull())
-                return;
-
-            preview_->setPixmap(QPixmap::fromImage(img).scaled(preview_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
-        });
-
-    stateChange(DeviceEvent::Connect);
-    updateParams();
+    deviceRequestPending_ = true;
     buttons();
+    QMetaObject::invokeMethod(deviceWorker_, &DeviceWorker::open, Qt::QueuedConnection, index, path);
 }
 
-
 void MainWindow::start(bool once) {
-    if (!device_ || !fsm_.Can(DeviceEvent::StartAcquire))
+    if (closing_ || deviceRequestPending_ || !fsm_.Can(DeviceEvent::StartAcquire))
         return;
 
     if (auto *field = focusWidget(); field && form_->indexOf(field) >= 0)
         field->clearFocus();
 
-    auto status = device_->Start(++runId_);
-    if (!status) {
-        log("ERROR", QString::fromStdString(status.GetError().ToString()));
-        buttons();
-        return;
-    }
-
-    singleFrame_ = once;
-    reportView_->clear();
-    stateChange(DeviceEvent::StartAcquire);
-    updateParams();
+    deviceRequestPending_ = true;
+    ++runId_;
     buttons();
+    QMetaObject::invokeMethod(deviceWorker_, &DeviceWorker::start, Qt::QueuedConnection, runId_, once);
 }
 
-void MainWindow::preview()
-{
+void MainWindow::preview() {
+    if (closing_ || fsm_.State() != DeviceState::Acquiring)
+        return;
+    const auto latest = deviceWorker_->takePreviewFrame();
+    if (latest.runId == runId_ && latest.frame)
+        displayFrame(latest.frame);
+}
+
+void MainWindow::displayFrame(const FramePtr &frame) {
+    struct BufferOwner { FramePtr frame; };
+    QImage::Format format;
+    switch (frame->Format()) {
+    case PixelFormat::Mono8:  format = QImage::Format_Grayscale8; break;
+    case PixelFormat::Mono12:
+    case PixelFormat::Mono16: format = QImage::Format_Grayscale16; break;
+    case PixelFormat::RGB8:   format = QImage::Format_RGB888; break;
+    default: return;
+    }
+
+    const QImage image(frame->Data(), frame->Width(), frame->Height(), frame->Stride(), format,
+                       [](void *p) { delete static_cast<BufferOwner *>(p); }, new BufferOwner{frame});
+    if (!image.isNull())
+        preview_->setPixmap(QPixmap::fromImage(image).scaled(preview_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
 }
 
 void MainWindow::stop() {
-    if (!device_ || !fsm_.Can(DeviceEvent::RequestStop))
+    if (closing_ || !fsm_.Can(DeviceEvent::RequestStop))
         return;
+    previewTimer_.stop();
     stateChange(DeviceEvent::RequestStop);
     buttons();
-    const auto status = device_->Stop();
-    if (!status)
-        deviceFailed(status.GetError());
+    QMetaObject::invokeMethod(deviceWorker_, &DeviceWorker::stop, Qt::QueuedConnection);
 }
 
 void MainWindow::detach() {
-    if (!device_ || !fsm_.Can(DeviceEvent::Disconnect))
+    if (closing_ || deviceRequestPending_ || !fsm_.Can(DeviceEvent::Disconnect))
         return;
-    auto status = device_->Close();
-    if (!status) {
-        deviceFailed(status.GetError());
-        return;
-    }
-
-    disconnectDeviceSignals();
-    device_ = nullptr;
-    stateChange(DeviceEvent::Disconnect);
-    updateParams();
+    deviceRequestPending_ = true;
     buttons();
-}
-
-void MainWindow::disconnectDeviceSignals() {
-    // Queued signals from this attachment may still arrive after disconnect().
-    ++deviceAttachmentId_;
-    QObject::disconnect(deviceErrorConnection_);
-    QObject::disconnect(deviceFrameConnection_);
-    QObject::disconnect(deviceStoppedConnection_);
-    deviceErrorConnection_ = {};
-    deviceFrameConnection_ = {};
-    deviceStoppedConnection_ = {};
+    QMetaObject::invokeMethod(deviceWorker_, &DeviceWorker::close, Qt::QueuedConnection);
 }
 
 void MainWindow::recover() {
-    if (!device_ || !fsm_.Can(DeviceEvent::BeginRecover))
+    if (closing_ || deviceRequestPending_ || !fsm_.Can(DeviceEvent::BeginRecover))
         return;
     stateChange(DeviceEvent::BeginRecover);
     buttons();
-
-    auto status = device_->Close();
-    if (status)
-        status = device_->Open(path_);
-    if (!status) {
-        deviceFailed(status.GetError());
-        return;
-    }
-
-    stateChange(DeviceEvent::RecoverDone);
-    updateParams();
-    buttons();
-    log("INFO", "设备已恢复");
+    QMetaObject::invokeMethod(deviceWorker_, &DeviceWorker::recover, Qt::QueuedConnection);
 }
 
-void MainWindow::deviceFailed(const Error &error) {
-    log("ERROR", QString::fromStdString(error.ToString()));
+void MainWindow::deviceFailed(const QString &error) {
+    if (closing_)
+        return;
+    log("ERROR", error);
+    previewTimer_.stop();
     if (fsm_.Can(DeviceEvent::Fail)) {
         stateChange(DeviceEvent::Fail);
         buttons();
     }
 }
 
-void MainWindow::updateParams() {
-    undo_.clear();
-    const auto parameters = device_ ? device_->Parameters() : QList<DeviceParam>{};
+void MainWindow::updateParams(const QList<DeviceParam> &parameters) {
+    parameterHistory_.clear();
+    parameterIndex_ = 0;
     if (form_->rowCount() == parameters.size()) {
         int row = 0;
         for (const auto &parameter : parameters) {
@@ -436,61 +435,86 @@ void MainWindow::rebuildParamForm(const QList<DeviceParam> &parameters) {
         showParameterValue(field, p.value);
         form_->addRow(p.key + " " + p.unit, field);
 
-        connect(field, &QLineEdit::editingFinished, this, [this, key = p.key, field] {
-            if (!device_ || fsm_.State() != DeviceState::Idle || field->isReadOnly())
-                return;
-
-            const auto before = readParameter(key, field->property("deviceValue"));
-            auto write = [this, key, field](const QVariant &value) {
-                if (!device_ || fsm_.State() != DeviceState::Idle || field->isReadOnly())
-                    return false;
-                const auto status = device_->SetParameter(key, value);
-                if (!status) {
-                    log("WARN", QString::fromStdString(status.GetError().ToString()));
-                    return false;
-                }
-                showParameterValue(field, readParameter(key, value));
-                return true;
-            };
-            if (!write(field->text())) {
-                showParameterValue(field, before);
-                return;
-            }
-
-            const auto after = field->property("deviceValue");
-            if (before.toString() != after.toString())
-                undo_.push(new Change(std::move(write), before, after));
+        connect(field, &QLineEdit::editingFinished, this, [this, field] {
+            if (field->text() != field->property("deviceValue").toString())
+                writeParameter(field, field->text(), ParameterAction::Edit);
         });
     }
 }
 
-QVariant MainWindow::readParameter(const QString &key, const QVariant &fallback) const {
-    for (const auto &parameter : device_->Parameters())
-        if (parameter.key == key)
-            return parameter.value;
-    return fallback;
+void MainWindow::writeParameter(QLineEdit *field, const QVariant &value, ParameterAction action) {
+    if (closing_ || deviceRequestPending_ || parameterField_ || fsm_.State() != DeviceState::Idle || field->isReadOnly())
+        return;
+
+    parameterField_ = field;
+    parameterAction_ = action;
+    buttons();
+    QMetaObject::invokeMethod(deviceWorker_, &DeviceWorker::writeParameter, Qt::QueuedConnection,
+                              field->objectName(), value, field->property("deviceValue"));
 }
 
-void MainWindow::buttons()
-{
-    bool idle = fsm_.State() == DeviceState::Idle;
-    auto state = fsm_.State();
+void MainWindow::stepParameterHistory(ParameterAction action) {
+    const auto index = action == ParameterAction::Undo ? parameterIndex_ - 1 : parameterIndex_;
+    if (index < 0 || index >= parameterHistory_.size())
+        return;
+    const auto &change = parameterHistory_.at(index);
+    auto *field = form_->parentWidget()->findChild<QLineEdit *>(change.key, Qt::FindDirectChildrenOnly);
+    if (field)
+        writeParameter(field, action == ParameterAction::Undo ? change.before : change.after, action);
+}
 
-    acts_["actScan"]->setEnabled(fsm_.State() == DeviceState::Disconnected);
-    acts_["actConnect"]->setEnabled(fsm_.Can(DeviceEvent::Connect) && tree_->currentItem());
-    acts_["actDisconnect"]->setEnabled(idle || state == DeviceState::Error);
-    acts_["actRecover"]->setEnabled(fsm_.Can(DeviceEvent::BeginRecover));
+void MainWindow::parameterWritten(const QString &error, const QVariant &before, const QVariant &after) {
+    if (closing_ || !parameterField_)
+        return;
+    auto *field = parameterField_.data();
+    parameterField_.clear();
+    showParameterValue(field, after);
+
+    if (!error.isEmpty()) {
+        log("WARN", error);
+    } else {
+        switch (parameterAction_) {
+        case ParameterAction::Edit:
+            if (before.toString() != after.toString()) {
+                parameterHistory_.resize(parameterIndex_);
+                parameterHistory_.append({field->objectName(), before, after});
+                ++parameterIndex_;
+            }
+            break;
+        case ParameterAction::Undo:
+            --parameterIndex_;
+            break;
+        case ParameterAction::Redo:
+            ++parameterIndex_;
+            break;
+        }
+    }
+    buttons();
+}
+
+void MainWindow::buttons() {
+    const auto state = fsm_.State();
+    const bool ready = !closing_ && !deviceRequestPending_;
+    const bool idle = ready && state == DeviceState::Idle;
+    const bool canEdit = idle && !parameterField_;
+
+    acts_["actScan"]->setEnabled(ready && state == DeviceState::Disconnected);
+    acts_["actConnect"]->setEnabled(ready && fsm_.Can(DeviceEvent::Connect) && tree_->currentItem());
+    acts_["actDisconnect"]->setEnabled(ready && (idle || state == DeviceState::Error));
+    acts_["actRecover"]->setEnabled(ready && fsm_.Can(DeviceEvent::BeginRecover));
     acts_["actSnap"]->setEnabled(idle);
     acts_["actStart"]->setEnabled(idle);
-    acts_["actStop"]->setEnabled(fsm_.State() == DeviceState::Acquiring);
+    acts_["actStop"]->setEnabled(ready && fsm_.Can(DeviceEvent::RequestStop));
+    acts_["actUndo"]->setEnabled(canEdit && parameterIndex_ > 0);
+    acts_["actRedo"]->setEnabled(canEdit && parameterIndex_ < parameterHistory_.size());
 
     for (int i = 0; i < form_->count(); ++i)
-        if (auto *w = form_->itemAt(i)->widget())
-            w->setEnabled(idle);
+        if (auto *widget = form_->itemAt(i)->widget())
+            widget->setEnabled(canEdit);
 
     const char *states[] = {"未连接", "就绪", "采集中", "处理中", "错误", "恢复中", "停止中"};
-    status_->setText(
-        QString("%1   |   16 bit   |   mm   |   OD   |   run=%2").arg(states[int(state)]).arg(runId_));
+    const auto status = closing_ ? "关闭中" : deviceRequestPending_ ? "设备操作中" : states[int(state)];
+    status_->setText(QString("%1   |   16 bit   |   mm   |   OD   |   run=%2").arg(status).arg(runId_));
 }
 
 void MainWindow::log(QString level, QString message)

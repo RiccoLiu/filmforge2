@@ -2,15 +2,12 @@
 // #include "ImageView.hpp"
 // #include "ff/PipelineController.hpp"
 // #include "ff/Report.hpp"
-#include <QElapsedTimer>
 #include <QMainWindow>
-#include <QMetaObject>
-#include <QPluginLoader>
 #include <QPointer>
 #include <QThread>
-#include <QUndoStack>
+#include <QTimer>
 #include <cstdint>
-#include <functional>
+#include <map>
 #include "device.hpp"
 
 #include "state_machine.hpp"
@@ -25,7 +22,7 @@ class QPlainTextEdit;
 class QTextBrowser;
 class QSlider;
 class QTabWidget;
-// class QAction;
+class DeviceWorker;
 class MainWindow : public QMainWindow
 {
   public:
@@ -34,15 +31,20 @@ class MainWindow : public QMainWindow
     // void selftest(const QString &);
 
   private:
+    void closeEvent(QCloseEvent *event) override;
+    void setupDeviceWorker();
+    void shutdownDeviceWorker();
     void scan();
     void attach();
     void detach();
     void recover();
-    void disconnectDeviceSignals();
-    void deviceFailed(const ff::Error &error);
-    void updateParams();
+    void deviceFailed(const QString &error);
+    void updateParams(const QList<ff::DeviceParam> &parameters);
     void rebuildParamForm(const QList<ff::DeviceParam> &parameters);
-    QVariant readParameter(const QString &key, const QVariant &fallback) const;
+    enum class ParameterAction { Edit, Undo, Redo };
+    void writeParameter(QLineEdit *field, const QVariant &value, ParameterAction action);
+    void stepParameterHistory(ParameterAction action);
+    void parameterWritten(const QString &error, const QVariant &before, const QVariant &after);
     void start(bool once);
     void stop();
     void buttons();
@@ -53,6 +55,7 @@ class MainWindow : public QMainWindow
     // void compare();
     // void project(bool write);
     void preview();
+    void displayFrame(const ff::FramePtr &frame);
     void log(QString, QString);
     void filterLog();
 
@@ -66,23 +69,29 @@ class MainWindow : public QMainWindow
     void stateChange(const ff::DeviceEvent& e);
 
 private:
-    uint64_t runId_ {0};
-
-    QString path_, db_;
-    ff::IDevice *device_ = nullptr;
-    QMetaObject::Connection deviceErrorConnection_;
-    QMetaObject::Connection deviceFrameConnection_;
-    QMetaObject::Connection deviceStoppedConnection_;
-    std::uint64_t deviceAttachmentId_ = 0;
+    quint64 runId_ = 0;
+    QString db_;
+    QThread deviceThread_;
+    DeviceWorker *deviceWorker_ = nullptr;
+    bool deviceRequestPending_ = false;
+    bool closing_ = false;
+    QTimer previewTimer_{this};
     ff::StateMachine fsm_;
 
     QLabel *status_;
 
     bool lossless_ = false;
-    bool singleFrame_ = false;
     std::map<QString, QAction *> acts_;
 
-    QUndoStack undo_;
+    struct ParameterChange {
+        QString key;
+        QVariant before;
+        QVariant after;
+    };
+    QList<ParameterChange> parameterHistory_;
+    qsizetype parameterIndex_ = 0;
+    QPointer<QLineEdit> parameterField_;
+    ParameterAction parameterAction_ = ParameterAction::Edit;
     QTreeWidget *tree_;
     QTabWidget *tabs_;
     QLabel *preview_;
@@ -92,7 +101,6 @@ private:
     QFormLayout *form_;
     QCheckBox *invert_;
     QSlider *ww_, *wl_, *gamma_;
-    std::vector<std::unique_ptr<QPluginLoader>> loaders_;
 
     QPlainTextEdit *logs_;
 
