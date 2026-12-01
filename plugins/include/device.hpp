@@ -50,22 +50,21 @@ class FF_DEVICE_API IDevice : public QObject
     ~IDevice() override = default;
 
     virtual const DeviceInfo& Info() const = 0;
-    virtual const QList<DeviceParam>& Parameters() const = 0;
-
+    virtual QList<DeviceParam> Parameters() const = 0;
     virtual Status SetParameter(const QString &key, const QVariant &value) = 0;
     virtual Status Open(const QString &uri) = 0;
     virtual Status Close() = 0;
     virtual Status Start(std::uint64_t runId) = 0;
-    virtual Status Stop() = 0; // 必须可重入、非阻塞
-    virtual StateMachine& State() = 0;
+    // Non-blocking. An accepted stop completes via acquisitionStopped or errorOccurred.
+    virtual Status Stop() = 0;
 
   Q_SIGNALS:
     void frameReady(ff::FramePtr frame);
-    void stateChanged(ff::DeviceState state);
     void errorOccurred(ff::Error error);
-    void progress(int percent);
+    void acquisitionStopped(quint64 runId);
 };
 
 } // namespace ff
 
-Q_DECLARE_INTERFACE(ff::IDevice, "org.filmforge.IDevice/1.0")
+#define FF_DEVICE_IID "org.filmforge.IDevice/1.1"
+Q_DECLARE_INTERFACE(ff::IDevice, FF_DEVICE_IID)

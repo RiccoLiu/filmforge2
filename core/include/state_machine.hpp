@@ -14,7 +14,8 @@ enum class DeviceState : std::uint8_t {
     Acquiring,
     Processing,
     Error,
-    Recovering
+    Recovering,
+    Stopping
 };
 
 enum class DeviceEvent : std::uint8_t {
@@ -26,19 +27,20 @@ enum class DeviceEvent : std::uint8_t {
     FinishProcessing,
     Fail,
     BeginRecover,
-    RecoverDone
+    RecoverDone,
+    RequestStop
 };
 
 [[nodiscard]] inline const char* ToString(const DeviceState& s) noexcept {
-    constexpr std::array<const char*, 6> names = {
-        "Disconnected", "Idle", "Acquiring", "Processing", "Error", "Recovering"};
+    constexpr std::array<const char*, 7> names = {
+        "Disconnected", "Idle", "Acquiring", "Processing", "Error", "Recovering", "Stopping"};
     return names[static_cast<std::size_t>(s)];
 }
 
 [[nodiscard]] inline const char* ToString(const DeviceEvent& e) noexcept {
-    constexpr std::array<const char*, 9> names = {
+    constexpr std::array<const char*, 10> names = {
         "Connect", "Disconnect", "StartAcquire", "StopAcquire", "EnterProcessing",
-        "FinishProcessing", "Fail", "BeginRecover", "RecoverDone"};
+        "FinishProcessing", "Fail", "BeginRecover", "RecoverDone", "RequestStop"};
     return names[static_cast<std::size_t>(e)];
 }
 
@@ -48,13 +50,14 @@ enum class DeviceEvent : std::uint8_t {
     case S::Disconnected: return e == E::Connect;
     case S::Idle:         return e == E::Disconnect || e == E::StartAcquire ||
                                  e == E::Fail;
-    case S::Acquiring:    return e == E::StopAcquire || e == E::EnterProcessing ||
+    case S::Acquiring:    return e == E::RequestStop || e == E::StopAcquire || e == E::EnterProcessing ||
                                  e == E::Fail || e == E::Disconnect;
     case S::Processing:   return e == E::FinishProcessing || e == E::Fail ||
                                  e == E::StopAcquire;
     case S::Error:        return e == E::BeginRecover || e == E::Disconnect;
     case S::Recovering:   return e == E::RecoverDone || e == E::Fail ||
                                  e == E::Disconnect;
+    case S::Stopping:     return e == E::StopAcquire || e == E::Fail;
     }
     return false;
 }
@@ -85,6 +88,7 @@ public:
         case DeviceEvent::Fail:             state_ = DeviceState::Error;       break;
         case DeviceEvent::BeginRecover:     state_ = DeviceState::Recovering;  break;
         case DeviceEvent::RecoverDone:      state_ = DeviceState::Idle;        break;
+        case DeviceEvent::RequestStop:      state_ = DeviceState::Stopping;    break;
         }
         return OK();
     }

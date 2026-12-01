@@ -17,39 +17,34 @@ namespace ff {
 class HikCamera final : public IDevice {
     Q_OBJECT
     Q_INTERFACES(ff::IDevice)
-    Q_PLUGIN_METADATA(IID "org.filmforge.IDevice/1.0" FILE "HikCamera.json")
+    Q_PLUGIN_METADATA(IID FF_DEVICE_IID FILE "HikCamera.json")
 
 public:
     HikCamera();
+    ~HikCamera() override;
 
     virtual Status Open(const QString &uri) override;
     virtual Status Close() override;
     virtual Status Start(std::uint64_t runId) override;
-    virtual Status Stop() override; // 必须可重入、非阻塞
+    virtual Status Stop() override;
     virtual Status SetParameter(const QString &key, const QVariant &value) override;
+    virtual QList<DeviceParam> Parameters() const override;
 
     virtual const DeviceInfo& Info() const override {
         return info_;
-    }
-    virtual StateMachine& State() override {
-        return fsm_;
-    }
-    virtual const QList<DeviceParam>& Parameters() const override {
-        return device_param_list_;
     }
 
 private:
     int StopGrabbing();
     void Finish(std::optional<Error> error = {});
     void Capture();
+    void RefreshFrameTimeout();
 
     Result<FramePtr> ReadFrame();
     Result<FramePtr> CopyFrame(void *handle, const MV_FRAME_OUT &input);
 
 private:
     DeviceInfo info_;
-    StateMachine fsm_;
-    QList<DeviceParam> device_param_list_;
 
     QTimer timer_{this};
     void *handle_ = nullptr;

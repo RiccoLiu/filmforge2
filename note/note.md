@@ -4,6 +4,27 @@
 
 ### 插件
 
+```
+Q_DECLARE_INTERFACE(ff::IDevice, "org.filmforge.IDevice/1.0")
+```
+
+```
+class HikCamera final : public IDevice {
+    Q_OBJECT
+    Q_INTERFACES(ff::IDevice)
+    Q_PLUGIN_METADATA(IID "org.filmforge.IDevice/1.0" FILE "HikCamera.json")
+
+public:
+    HikCamera();
+}
+```
+``` HikCamera.json
+{"IID":"org.filmforge.IDevice/1.0","className":"HikCamera","version":"1.0.0", "author":"lc"}
+```
+
+
+Q_DECLARE_INTERFACE
+
 Q_OBJECT
 作用：在类中启用 Qt 元对象系统（由 moc 生成 moc_HikCamera.cpp）。
 
@@ -53,3 +74,7 @@ QPluginLoader loader("ff_hik_camera.dll");
 
 4. dev->Open(uri) / dev->Start(runId) / dev->Parameters()
    └─ 通过纯虚函数多态调用
+
+
+
+Q_INTERFACES

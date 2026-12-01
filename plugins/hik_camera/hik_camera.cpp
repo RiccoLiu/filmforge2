@@ -6,12 +6,12 @@ namespace ff {
 
 static const struct DeviceParam kDeviceParamList[] = {
     {"ExposureTime", "ExposureTimeUs", "µs", "Exposure Time", ParamType::Real, 0.0f, 0.0f, 0.0f, {}, false},
-    {"Gain", "GainDb", "dB", "Gain", ParamType::Real, 0.0f, 0.0f, 0.0f, {}, false},
-    {"ResultingFrameRate", "fps", " ", "Frames Per Second", ParamType::Real, 0.0f, 0.0f, 0.0f, {}, false},
-    {"Width", "Width", "px", "Image Width", ParamType::Integer, 0, 0, 0, {}, false},
-    {"Height", "Height", "px", "Image Height", ParamType::Integer, 0, 0, 0, {}, false},
-    {"WidthMax", "WidthMax", "px", "Max Image Width", ParamType::Integer, 0, 0, 0, {}, false},
-    {"HeightMax", "HeightMax", "px", "Max Image Height", ParamType::Integer, 0, 0, 0, {}, false}
+    {"Gain", "GainDb", "DB", "Gain", ParamType::Real, 0.0f, 0.0f, 0.0f, {}, false},
+    {"ResultingFrameRate", "fps", " ", "Frames Per Second", ParamType::Real, 0.0f, 0.0f, 0.0f, {}, true},
+    {"Width", "Width", "Px", "Image Width", ParamType::Integer, 0, 0, 0, {}, false},
+    {"Height", "Height", "Px", "Image Height", ParamType::Integer, 0, 0, 0, {}, false},
+    {"WidthMax", "WidthMax", "Px", "Max Image Width", ParamType::Integer, 0, 0, 0, {}, true},
+    {"HeightMax", "HeightMax", "Px", "Max Image Height", ParamType::Integer, 0, 0, 0, {}, true}
 };
 
 template <size_t N> QString serialText(const unsigned char (&value)[N]) {
@@ -55,68 +55,76 @@ HikCamera::HikCamera() {
     connect(&timer_, &QTimer::timeout, this, &HikCamera::Capture);
 }
 
+HikCamera::~HikCamera() {
+    Close();
+}
+
 Status HikCamera::SetParameter(const QString &key, const QVariant &value) {
-
-    if (fsm_.State() != DeviceState::Idle)
-        return Status::Failure({ErrorCode::DeviceBusy, "相机未就绪", "ff.hik_camera"});
-
-    auto node = std::find_if(device_param_list_.begin(), device_param_list_.end(), [&](const auto &p) { return p.key == key; });
-    if (node == device_param_list_.end()) {
+    auto params = Parameters();
+    auto node = std::find_if(params.begin(), params.end(), [&](const auto &p) { return p.key == key; });
+    if (node == params.end()) {
         return Status::Failure({ErrorCode::OutOfRange, "相机参数无效", key.toStdString()});
     }
     if (node->readOnly) {
-        return OK();
+        return Status::Failure(MakeError(ErrorCode::InvalidArgument, "相机参数只读", key.toStdString()));
     }
 
     if (node->type == ParamType::Integer) {
         bool ok = false;
-        int number = value.toInt(&ok);
+        const qint64 min = node->minimum.toLongLong();
+        const qint64 max = node->maximum.toLongLong();
+        qint64 number = value.toLongLong(&ok);
         if (!ok) {
-            number = static_cast<int>(value.toDouble(&ok));
-            if (!ok) {
+            const double input = value.toDouble(&ok);
+            if (!ok || !std::isfinite(input)) {
                 return Status::Failure({ErrorCode::InvalidArgument, "相机参数类型错误", key.toStdString()});
             }
+            if (input <= static_cast<double>(min))
+                number = min;
+            else if (input >= static_cast<double>(max))
+                number = max;
+            else
+                number = static_cast<qint64>(input);
         }
-        int max = node->maximum.toInt();
-        int min = node->minimum.toInt();
-        
         number = std::clamp(number, min, max);
 
-        const int status = MV_CC_SetIntValue(handle_, node->key.toStdString().c_str(), number);
+        const int status = MV_CC_SetIntValueEx(handle_, node->key.toStdString().c_str(), number);
         if (status != MV_OK) {
             return Status::Failure(MakeError(ErrorCode::AcquisitionFailed, key.toStdString() + " 写入", info_.id));
         }
     } else if (node->type == ParamType::Real) {
         bool ok = false;
         double number = value.toDouble(&ok);
-        if (!ok) {
-            number = static_cast<double>(value.toInt(&ok));
-            if (!ok) {
-                return Status::Failure({ErrorCode::InvalidArgument, "相机参数类型错误", key.toStdString()});
-            }
+        if (!ok || !std::isfinite(number)) {
+            return Status::Failure({ErrorCode::InvalidArgument, "相机参数类型错误", key.toStdString()});
         }
         double max = node->maximum.toDouble();
         double min = node->minimum.toDouble();
         
         number = std::clamp(number, min, max);
 
-        const int status = MV_CC_SetIntValue(handle_, node->key.toStdString().c_str(), number);
+        // ExposureTime/Gain 是浮点节点，必须用 SetFloatValue，SetIntValue 会失败
+        const int status = MV_CC_SetFloatValue(handle_, node->key.toStdString().c_str(), static_cast<float>(number));
         if (status != MV_OK) {
             return Status::Failure(MakeError(ErrorCode::AcquisitionFailed, key.toStdString() + " 写入", info_.id));
         }
-
-    } else if (node->type == ParamType::Text) {
-        // TODO:
+    } else {
+        return Status::Failure(MakeError(ErrorCode::InvalidArgument, "不支持的相机参数类型", key.toStdString()));
     }
 
-    return OK(); // TODO: 实现
+    RefreshFrameTimeout(); // 参数可能影响帧周期（曝光/带宽），写入成功后重算看门狗超时
+    return OK();
 }
 
 Status HikCamera::Open(const QString &uri) {
-    if (fsm_.State() != DeviceState::Disconnected) {
-        return Status::Failure({ErrorCode::DeviceBusy, "相机已打开", info_.id}); 
+    if (opened_) {
+        return Status::Failure(MakeError(ErrorCode::DeviceBusy, "相机句柄仍处于打开状态", info_.id));
     }
-
+    if (handle_) {
+        const auto status = Close();
+        if (!status)
+            return status;
+    }
     MV_CC_DEVICE_INFO_LIST devices{};
     int status = MV_CC_EnumDevices(MV_GIGE_DEVICE | MV_USB_DEVICE, &devices);
     if (status != MV_OK) {
@@ -150,10 +158,14 @@ Status HikCamera::Open(const QString &uri) {
     }
     opened_ = true;
 
+    return OK();
+}
+
+QList<DeviceParam> HikCamera::Parameters() const {
+    QList<DeviceParam> params;
+    if (!opened_)
+        return params;
     for (const auto &param : kDeviceParamList) {
-        if (param.readOnly) {
-            continue;
-        }
         if (param.type == ParamType::Real) {
             MVCC_FLOATVALUE range{};
             if (MV_CC_GetFloatValue(handle_, param.key.toStdString().c_str(), &range) == MV_OK) {
@@ -162,7 +174,7 @@ Status HikCamera::Open(const QString &uri) {
                 device_param.maximum = range.fMax;
                 device_param.minimum = range.fMin;
 
-                device_param_list_.emplace_back(device_param);
+                params.emplace_back(device_param);
             }
         } else if (param.type == ParamType::Integer) {
             MVCC_INTVALUE_EX range{};
@@ -171,33 +183,52 @@ Status HikCamera::Open(const QString &uri) {
                 device_param.value = range.nCurValue;
                 device_param.maximum = range.nMax;
                 device_param.minimum = range.nMin;
-                device_param_list_.emplace_back(device_param);
+                params.emplace_back(device_param);
             }
         }
     }
-    Status st = fsm_.Apply(DeviceEvent::Connect);
-    if (st) {
-        emit stateChanged(fsm_.State());
-    }
-    return OK();
+
+    return params;
 }
 
 Status HikCamera::Close() {
     StopGrabbing();
-    if (opened_)
-        MV_CC_CloseDevice(handle_);
-    if (handle_)
-        MV_CC_DestroyHandle(handle_);
+    if (opened_ && MV_CC_CloseDevice(handle_) == MV_OK)
+        opened_ = grabbing_ = false;
+    if (handle_) {
+        const int status = MV_CC_DestroyHandle(handle_);
+        if (status != MV_OK) {
+            return Status::Failure(MakeError(ErrorCode::AcquisitionFailed,
+                "释放相机句柄失败 (MVS " + std::to_string(status) + ")", info_.id));
+        }
+    }
 
     handle_ = nullptr;
     opened_ = grabbing_ = false;
-    device_param_list_.clear();
-    return OK(); // TODO: 实现
+    return OK();
+}
+
+// 帧周期 = max(曝光时间, 1/实际可达帧率)，×2 容忍单帧抖动/丢帧，3s 底数兜底
+void HikCamera::RefreshFrameTimeout() {
+    double exposure_s = 0.0;
+    MVCC_FLOATVALUE value{};
+    if (MV_CC_GetFloatValue(handle_, "ExposureTime", &value) == MV_OK)
+        exposure_s = std::max(0.0, static_cast<double>(value.fCurValue) / 1e6);
+
+    double fps = 0.0;
+    if (MV_CC_GetFloatValue(handle_, "ResultingFrameRate", &value) == MV_OK)
+        fps = std::max(0.0, static_cast<double>(value.fCurValue));
+
+    const double period = std::max(exposure_s, fps > 0.0 ? 1.0 / fps : 0.0);
+    frameTimeout_ = std::chrono::duration<double>(3.0 + 2.0 * period);
 }
 
 Status HikCamera::Start(std::uint64_t runId) {
-    if (fsm_.State() != DeviceState::Idle) {
-        return Status({ErrorCode::DeviceBusy, "相机未就绪", info_.id});
+    if (!opened_) {
+        return Status::Failure(MakeError(ErrorCode::DeviceNotConnected, "相机未打开", info_.id));
+    }
+    if (grabbing_ || stopPending_) {
+        return Status::Failure(MakeError(ErrorCode::DeviceBusy, "相机正在采集或停止中", info_.id));
     }
     for (const auto &setting : {std::pair{"TriggerMode", "Off"}, std::pair{"AcquisitionMode", "Continuous"}}) {
         const int status = MV_CC_SetEnumValueByString(handle_, setting.first, setting.second);
@@ -214,31 +245,25 @@ Status HikCamera::Start(std::uint64_t runId) {
     run_ = runId;
 
     sequence_ = 0;
-    
-    MVCC_FLOATVALUE exposure{};
-    MV_CC_GetFloatValue(handle_, "ExposureTime", &exposure);
 
-    frameTimeout_ = std::chrono::duration<double>(3.0 + std::max(0.0, exposure.fCurValue / 1e6));
+    RefreshFrameTimeout();
     lastFrame_ = std::chrono::steady_clock::now();
 
-    Status st = fsm_.Apply(DeviceEvent::StartAcquire);
-    if (st && !stopPending_) {
-        timer_.start(1);
-    }
-    return OK(); // TODO: 实现
+    timer_.start(1);
+    return OK();
 }
 
 Status HikCamera::Stop() {
-    if (!grabbing_ || stopPending_)
+    if (stopPending_)
         return OK();
     timer_.stop();
     stopPending_ = true;
-    QMetaObject::invokeMethod(this, [this] {
-        if (stopPending_)
+    QMetaObject::invokeMethod(this, [this, runId = run_] {
+        if (stopPending_ && runId == run_)
             Finish();
     }, Qt::QueuedConnection);
 
-    return OK(); // 必须可重入、非阻塞。TODO: 实现
+    return OK();
 }
 
 int HikCamera::StopGrabbing() {
@@ -259,12 +284,8 @@ void HikCamera::Finish(std::optional<Error> error)
         error = MakeError(ErrorCode::AcquisitionFailed, "停止采集", info_.id);
     if (error)
         emit errorOccurred(*error);
-    if (error) {
-        fsm_.Apply(DeviceEvent::Fail);
-    } else {
-        fsm_.Apply(DeviceEvent::StopAcquire);
-
-    }
+    else
+        emit acquisitionStopped(run_);
 }
 Result<FramePtr> HikCamera::ReadFrame()
 {
@@ -281,7 +302,7 @@ Result<FramePtr> HikCamera::ReadFrame()
         return Result<FramePtr>::Failure({ErrorCode::DeviceNotConnected, "相机连接已断开", info_.id});
     if (std::chrono::steady_clock::now() - lastFrame_ >= frameTimeout_)
         return Result<FramePtr>::Failure({ErrorCode::Timeout, "等待相机帧超时", info_.id});
-    return Result<FramePtr>::Failure({ErrorCode::InternalError, "读取相机帧失败", info_.id});
+    return Result<FramePtr>::Success(nullptr); // 宽限期内本轮无帧，继续等下一轮
 }
 
 Result<FramePtr> HikCamera::CopyFrame(void *handle, const MV_FRAME_OUT &input) {
@@ -325,6 +346,8 @@ void HikCamera::Capture()
         if (!result.HasValue())
             return;
         auto frame = result.GetValue();
+        if (!frame)
+            return; // 宽限期内没取到帧，不更新 lastFrame_、不发通知
         lastFrame_ = std::chrono::steady_clock::now();
         emit frameReady(frame);
     }

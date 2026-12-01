@@ -4,22 +4,27 @@
 // #include "ff/Report.hpp"
 #include <QElapsedTimer>
 #include <QMainWindow>
+#include <QMetaObject>
 #include <QPluginLoader>
 #include <QPointer>
 #include <QThread>
 #include <QUndoStack>
+#include <cstdint>
 #include <functional>
 #include "device.hpp"
+
+#include "state_machine.hpp"
+
 class QCheckBox;
 class QComboBox;
 class QLineEdit;
 class QTreeWidget;
 class QFormLayout;
-// class QLabel;
+class QLabel;
 class QPlainTextEdit;
 class QTextBrowser;
 class QSlider;
-// class QTabWidget;
+class QTabWidget;
 // class QAction;
 class MainWindow : public QMainWindow
 {
@@ -32,7 +37,12 @@ class MainWindow : public QMainWindow
     void scan();
     void attach();
     void detach();
-    void params();
+    void recover();
+    void disconnectDeviceSignals();
+    void deviceFailed(const ff::Error &error);
+    void updateParams();
+    void rebuildParamForm(const QList<ff::DeviceParam> &parameters);
+    QVariant readParameter(const QString &key, const QVariant &fallback) const;
     void start(bool once);
     void stop();
     void buttons();
@@ -45,12 +55,31 @@ class MainWindow : public QMainWindow
     void preview();
     void log(QString, QString);
     void filterLog();
+
+    struct LogEntry {
+        QString level;
+        std::uint64_t runId;
+        QString text;
+    };
+    bool matchesLogFilter(const LogEntry &entry) const;
+
+    void stateChange(const ff::DeviceEvent& e);
+
 private:
+    uint64_t runId_ {0};
+
     QString path_, db_;
     ff::IDevice *device_ = nullptr;
-    ff::DeviceState state_ = ff::DeviceState::Disconnected;
+    QMetaObject::Connection deviceErrorConnection_;
+    QMetaObject::Connection deviceFrameConnection_;
+    QMetaObject::Connection deviceStoppedConnection_;
+    std::uint64_t deviceAttachmentId_ = 0;
+    ff::StateMachine fsm_;
 
-    bool busy_ = false, lossless_ = false, hadError_ = false;
+    QLabel *status_;
+
+    bool lossless_ = false;
+    bool singleFrame_ = false;
     std::map<QString, QAction *> acts_;
 
     QUndoStack undo_;
@@ -67,34 +96,7 @@ private:
 
     QPlainTextEdit *logs_;
 
-    QStringList history_;
+    QList<LogEntry> history_;
     QComboBox *logLevel_;
     QLineEdit *logRun_;
-    // void job(std::function<void()>);
-    // void present(ff::FramePtr, ff::FramePtr, std::shared_ptr<const ff::TilePyramid>);
-    // ff::IDevice *device_ = nullptr;
-    // std::vector<std::unique_ptr<QPluginLoader>> loaders_;
-    // ff::PipelineController pipe_;
-    // std::optional<ff::CalibrationSet> cal_;
-    // std::optional<ff::QcReport> report_;
-    // ff::DeviceState state_ = ff::DeviceState::Disconnected;
-    // ff::LutParams lut_;
-    // ff::FramePtr frame_, corrected_;
-    // std::map<QString, QAction *> acts_;
-    // QTreeWidget *tree_;
-    // QFormLayout *form_;
-    // QTabWidget *tabs_;
-    // QLabel *preview_;
-    // ImageView *image_;
-    // QTextBrowser *reportView_;
-    // QPlainTextEdit *logs_;
-    // QLabel *status_;
-    // QUndoStack undo_;
-    // QThread *job_ = nullptr;
-    // QString path_, test_, db_;
-    // QCheckBox *invert_;
-    // QSlider *ww_, *wl_, *gamma_;
-    // bool busy_ = false, lossless_ = false, hadError_ = false;
-    // QElapsedTimer stopTime_;
-    // int previousCount_ = 0;
 };
