@@ -1,6 +1,6 @@
 
 
-add_library(ff_device SHARED include/device.hpp src/device.cpp)
+add_library(ff_device SHARED include/device.hpp include/plugin_manager.h src/plugin_manager.cpp src/device.cpp)
 target_include_directories(ff_device PUBLIC include)
 target_compile_definitions(ff_device PRIVATE FF_API_BUILD)
 target_link_libraries(ff_device PUBLIC ff_core Qt6::Core)
